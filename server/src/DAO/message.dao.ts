@@ -29,6 +29,12 @@ export class MessageDAO {
   async findFirstUserMessage(chatId: string) {
     return MessageModel.findOne({ chatId, role: 'user' }).sort({ createdAt: 1, _id: 1 }).exec();
   }
+
+  /** Lists a bounded batch of a chat's messages for its owner, oldest first. */
+  async listBatchByChatForUser(chatId: string, userId: string, limit: number, afterId?: string) {
+    const filter = afterId ? { chatId, userId, _id: { $gt: afterId } } : { chatId, userId };
+    return MessageModel.find(filter).sort({ createdAt: 1, _id: 1 }).limit(limit).exec();
+  }
 }
 
 /** Shared message persistence adapter. */

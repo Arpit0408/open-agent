@@ -11,11 +11,20 @@ describe('AppHeader export', () => {
   });
 
   it('disables export when there are no messages or a reply is streaming', () => {
-    vi.stubGlobal('matchMedia', vi.fn(() => ({ matches: false })));
+    vi.stubGlobal(
+      'matchMedia',
+      vi.fn(() => ({ matches: false })),
+    );
 
     const { rerender } = render(
       <ThemeProvider>
-        <AppHeader title="New chat" sidebarCollapsed={false} onMenuClick={vi.fn()} messages={[]} busy={false} />
+        <AppHeader
+          title="New chat"
+          sidebarCollapsed={false}
+          onMenuClick={vi.fn()}
+          messages={[]}
+          busy={false}
+        />
       </ThemeProvider>,
     );
     expect(screen.getByRole('button', { name: 'Export chat as Markdown' })).toBeDisabled();
@@ -30,7 +39,10 @@ describe('AppHeader export', () => {
   });
 
   it('downloads the current chat as Markdown and revokes the object URL', async () => {
-    vi.stubGlobal('matchMedia', vi.fn(() => ({ matches: false })));
+    vi.stubGlobal(
+      'matchMedia',
+      vi.fn(() => ({ matches: false })),
+    );
     let exportedBlob: Blob | undefined;
     const createObjectURL = vi.fn((blob: Blob) => {
       exportedBlob = blob;
@@ -43,7 +55,9 @@ describe('AppHeader export', () => {
       revokeObjectURL,
     });
     let downloadedName = '';
-    const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(function (this: HTMLAnchorElement) {
+    const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(function (
+      this: HTMLAnchorElement,
+    ) {
       downloadedName = this.download;
     });
     const messages: Message[] = [
@@ -67,5 +81,89 @@ describe('AppHeader export', () => {
     expect(downloadedName).toBe('trip-to-kyoto.md');
     expect(click).toHaveBeenCalledOnce();
     expect(revokeObjectURL).toHaveBeenCalledWith('blob:chat-export');
+  });
+});
+
+describe('AppHeader account data export', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
+
+  it('shows a busy state while exporting and downloads the JSON file', async () => {
+    vi.stubGlobal(
+      'matchMedia',
+      vi.fn(() => ({ matches: false })),
+    );
+    let resolveFetch!: (value: Response) => void;
+    const fetchMock = vi.fn(
+      () =>
+        new Promise<Response>((resolve) => {
+          resolveFetch = resolve;
+        }),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+    const createObjectURL = vi.fn(() => 'blob:account-export');
+    const revokeObjectURL = vi.fn();
+    vi.stubGlobal('URL', { ...URL, createObjectURL, revokeObjectURL });
+    let downloadedName = '';
+    vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(function (this: HTMLAnchorElement) {
+      downloadedName = this.download;
+    });
+
+    render(
+      <ThemeProvider>
+        <AppHeader title="New chat" sidebarCollapsed={false} onMenuClick={vi.fn()} />
+      </ThemeProvider>,
+    );
+
+    const exportPromise = userEvent.click(screen.getByRole('button', { name: 'Export my data' }));
+
+    const busyButton = await screen.findByRole('button', { name: 'Exporting…' });
+    expect(busyButton).toBeDisabled();
+
+    resolveFetch(
+      new Response('{"user":{},"chats":[]}', {
+        status: 200,
+        headers: {
+          'Content-Type': 'application/json',
+          'Content-Disposition': 'attachment; filename="quietchat-export-2026-12-23.json"',
+        },
+      }),
+    );
+    await exportPromise;
+
+    expect(downloadedName).toBe('quietchat-export-2026-12-23.json');
+    expect(revokeObjectURL).toHaveBeenCalledWith('blob:account-export');
+    expect(screen.getByRole('button', { name: 'Export my data' })).toBeEnabled();
+  });
+
+  it('shows an error message when exporting fails', async () => {
+    vi.stubGlobal(
+      'matchMedia',
+      vi.fn(() => ({ matches: false })),
+    );
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(
+        async () =>
+          new Response(
+            JSON.stringify({ success: false, message: 'Export failed', error: { code: 'ERR', details: [] } }),
+            {
+              status: 500,
+              headers: { 'Content-Type': 'application/json' },
+            },
+          ),
+      ),
+    );
+
+    render(
+      <ThemeProvider>
+        <AppHeader title="New chat" sidebarCollapsed={false} onMenuClick={vi.fn()} />
+      </ThemeProvider>,
+    );
+
+    await userEvent.click(screen.getByRole('button', { name: 'Export my data' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent('Export failed');
   });
 });

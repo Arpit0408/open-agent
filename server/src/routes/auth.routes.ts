@@ -1,6 +1,7 @@
 import { Router } from 'express';
 import { authController } from '../controller/auth.controller.js';
 import type { AuthController } from '../controller/auth.controller.js';
+import { exportController } from '../controller/export.controller.js';
 import { requireAuth } from '../middleware/auth.middleware.js';
 import { createAuthRateLimit } from '../middleware/authRateLimit.middleware.js';
 import { createGoogleOAuth } from '../middleware/googleOAuth.middleware.js';
@@ -35,5 +36,6 @@ export function createAuthRouter(controller: AuthController = authController): R
   router.post('/refresh', controller.refresh);
   router.post('/logout', controller.logout);
   router.get('/me', requireAuth, controller.me);
+  router.get('/me/export', requireAuth, exportController.exportMyData);
   return router;
 }

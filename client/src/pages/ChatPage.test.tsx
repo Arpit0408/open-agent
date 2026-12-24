@@ -95,6 +95,73 @@ describe('chat workspace', () => {
     Reflect.deleteProperty(Element.prototype, 'scrollIntoView');
   });
 
+  it('shows the open chat title in the browser tab', async () => {
+    renderChat('/chats/chat-1');
+
+    await waitFor(() => expect(document.title).toBe('Trip to Kyoto · QuietChat'));
+  });
+
+  it('shows only the app name in the browser tab for a new chat', async () => {
+    document.title = 'Stale title';
+    renderChat('/chats');
+
+    await screen.findByRole('link', { name: 'Trip to Kyoto' });
+    expect(document.title).toBe('QuietChat');
+  });
+
+  it('updates the browser tab title when switching to another chat', async () => {
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+      if (url === '/api/conversation') return Response.json({ success: true, data: { conversations: chats } });
+      if (url === '/api/conversation/chat-1/messages' || url === '/api/conversation/chat-2/messages') {
+        return Response.json({ success: true, data: { messages: [] } });
+      }
+      throw new Error(`Unexpected request: ${url}`);
+    }));
+    const user = userEvent.setup();
+    renderChat('/chats/chat-1');
+    await waitFor(() => expect(document.title).toBe('Trip to Kyoto · QuietChat'));
+
+    await user.click(await screen.findByRole('link', { name: 'Team time zones' }));
+
+    await waitFor(() => expect(document.title).toBe('Team time zones · QuietChat'));
+  });
+
+  it('updates the browser tab title after renaming the open chat', async () => {
+    vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
+      if (url === '/api/conversation/chat-1' && init?.method === 'PATCH') {
+        return Response.json({
+          success: true,
+          data: { conversation: { id: 'chat-1', title: 'Spring in Kyoto', updatedAt: new Date().toISOString() } },
+        });
+      }
+      if (url === '/api/conversation') return Response.json({ success: true, data: { conversations: chats } });
+      if (url === '/api/conversation/chat-1/messages') {
+        return Response.json({ success: true, data: { messages: [] } });
+      }
+      throw new Error(`Unexpected request: ${url}`);
+    }));
+    const user = userEvent.setup();
+    renderChat('/chats/chat-1');
+    await waitFor(() => expect(document.title).toBe('Trip to Kyoto · QuietChat'));
+
+    await user.click(screen.getByRole('button', { name: 'Rename Trip to Kyoto' }));
+    const titleInput = screen.getByRole('textbox', { name: 'Chat title' });
+    await user.clear(titleInput);
+    await user.type(titleInput, 'Spring in Kyoto');
+    await user.click(screen.getByRole('button', { name: 'Save' }));
+
+    await waitFor(() => expect(document.title).toBe('Spring in Kyoto · QuietChat'));
+  });
+
+  it('restores the default browser tab title when the chat page unmounts', async () => {
+    const { unmount } = renderChat('/chats/chat-1');
+    await waitFor(() => expect(document.title).toBe('Trip to Kyoto · QuietChat'));
+
+    unmount();
+
+    expect(document.title).toBe('QuietChat');
+  });
+
   it('sends selected tools with the first message of a new chat', async () => {
     const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
       if (url === '/api/tools') return Response.json({
@@ -1344,5 +1411,96 @@ describe('isNearBottom', () => {
 
   it('returns true when the distance is negative', () => {
     expect(isNearBottom({ scrollHeight: 1000, clientHeight: 500, scrollTop: 520 })).toBe(true);
+  });
+});
+
+describe('chat loading placeholders', () => {
+  const chats = [
+    { id: 'chat-1', title: 'First', updatedAt: new Date().toISOString() },
+    { id: 'chat-2', title: 'Second', updatedAt: new Date().toISOString() },
+  ];
+  const chatList = () => Response.json({ success: true, data: { conversations: chats } });
+  const messageList = (content: string) => Response.json({
+    success: true, data: { messages: [{ id: content, role: 'assistant', content }] },
+  });
+  const never = () => new Promise<Response>(() => {});
+
+  function renderPage(path: string, respond: (url: string) => Response | Promise<Response>) {
+    vi.stubGlobal('matchMedia', () => ({ matches: false }));
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => respond(url)));
+    Object.defineProperty(Element.prototype, 'scrollIntoView', { configurable: true, value: vi.fn() });
+    render(
+      <MemoryRouter initialEntries={[path]}>
+        <ThemeProvider>
+          <Routes>
+            <Route path="/chats" element={<ChatPage />} />
+            <Route path="/chats/:chatId" element={<ChatPage />} />
+          </Routes>
+        </ThemeProvider>
+      </MemoryRouter>,
+    );
+  }
+
+  afterEach(() => {
+    Reflect.deleteProperty(Element.prototype, 'scrollIntoView');
+  });
+
+  it('shows placeholders and one status while an existing chat loads', () => {
+    renderPage('/chats/chat-1', never);
+
+    expect(screen.getByTestId('message-placeholders')).toBeInTheDocument();
+    expect(screen.getAllByRole('status')).toHaveLength(1);
+    expect(screen.queryByText('What would you like to explore?')).not.toBeInTheDocument();
+  });
+
+  it('shows the welcome screen at once for a new chat', () => {
+    renderPage('/chats', never);
+
+    expect(screen.getByText('What would you like to explore?')).toBeInTheDocument();
+    expect(screen.queryByTestId('message-placeholders')).not.toBeInTheDocument();
+  });
+
+  it('replaces placeholders with the loaded messages', async () => {
+    renderPage('/chats/chat-1', (url) => (url === '/api/conversation' ? chatList() : messageList('Hello there')));
+
+    expect(await screen.findByText('Hello there')).toBeInTheDocument();
+    expect(screen.queryByTestId('message-placeholders')).not.toBeInTheDocument();
+  });
+
+  it('removes placeholders and shows the error when loading fails', async () => {
+    renderPage('/chats/chat-1', (url) => {
+      if (url === '/api/conversation') return chatList();
+      throw new Error('offline');
+    });
+
+    expect(await screen.findByRole('alert')).toHaveTextContent('Unable to load messages.');
+    expect(screen.queryByTestId('message-placeholders')).not.toBeInTheDocument();
+  });
+
+  it('keeps the second chat when the first chat responds late', async () => {
+    let finishFirst: (response: Response) => void = () => {};
+    let finishSecond: (response: Response) => void = () => {};
+    renderPage('/chats/chat-1', (url) => {
+      if (url === '/api/conversation') return chatList();
+      if (url.includes('chat-1')) return new Promise<Response>((resolve) => { finishFirst = resolve; });
+      return new Promise<Response>((resolve) => { finishSecond = resolve; });
+    });
+    await userEvent.setup().click(await screen.findByRole('link', { name: 'Second' }));
+    await act(async () => finishSecond(messageList('From the second chat')));
+    await act(async () => finishFirst(messageList('From the first chat')));
+
+    expect(screen.getByText('From the second chat')).toBeInTheDocument();
+    expect(screen.queryByText('From the first chat')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('message-placeholders')).not.toBeInTheDocument();
+  });
+
+  it('removes the sidebar placeholders and shows the error when the chat list fails', async () => {
+    renderPage('/chats', () => {
+      throw new Error('offline');
+    });
+
+    expect(await screen.findByRole('alert')).toHaveTextContent('Unable to load chats.');
+    expect(screen.queryByRole('status')).not.toBeInTheDocument();
+    expect(screen.queryByText('No chats yet')).not.toBeInTheDocument();
   });
 });

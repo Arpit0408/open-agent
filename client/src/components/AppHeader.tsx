@@ -4,7 +4,7 @@ import { IconButton } from './IconButton.tsx';
 import { ThemeToggle } from './ThemeToggle.tsx';
 import type { Message } from '../api/chats.ts';
 import { chatToMarkdown, chatTitleToFilename } from '../utils/chatMarkdown.ts';
-import { exportUserData } from '../api/client.ts';
+import { ApiError, exportUserData } from '../api/client.ts';
 
 type Props = {
   title: string;
@@ -39,7 +39,7 @@ export function AppHeader({ title, sidebarCollapsed, onMenuClick, messages = [],
     try {
       await exportUserData();
     } catch (error) {
-      setExportError(error instanceof Error ? error.message : 'Unable to export your data.');
+      setExportError(error instanceof ApiError ? error.message : 'Export failed. Check your connection.');
     } finally {
       setExporting(false);
     }

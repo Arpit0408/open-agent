@@ -1,4 +1,10 @@
-import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
+import { EventEmitter } from 'node:events';
+import type { NextFunction, Request, Response } from 'express';
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
+import { ExportController } from './controller/export.controller.js';
+import type { ChatDAO } from './DAO/chat.dao.js';
+import type { MessageDAO } from './DAO/message.dao.js';
+import type { UserDAO } from './DAO/user.dao.js';
 import { MongoMemoryServer } from 'mongodb-memory-server';
 import mongoose from 'mongoose';
 import request from 'supertest';
@@ -130,5 +136,132 @@ describe('GET /api/auth/me/export', () => {
     expect(payload.chats[0].messages).toHaveLength(55);
     expect(payload.chats[0].messages[0].content).toBe('msg-0');
     expect(payload.chats[0].messages[54].content).toBe('msg-54');
+  });
+  it('paginates across multiple chat batches and preserves same-timestamp order', async () => {
+    const alice = await registerUser('Alice', 'alice-chats@example.com');
+    const chats = Array.from({ length: 55 }, (_, i) => ({
+      userId: alice.id,
+      title: `Chat ${i}`,
+    }));
+    const inserted = await ChatModel.insertMany(chats);
+
+    const sameTime = new Date('2026-02-01T12:00:00.000Z');
+    await MessageModel.create({
+      chatId: inserted[0]._id,
+      userId: alice.id,
+      role: 'user',
+      content: 'Same-time A',
+      createdAt: sameTime,
+    });
+    await MessageModel.create({
+      chatId: inserted[0]._id,
+      userId: alice.id,
+      role: 'assistant',
+      content: 'Same-time B',
+      createdAt: sameTime,
+    });
+
+    const response = await request(app)
+      .get('/api/auth/me/export')
+      .set('Authorization', `Bearer ${alice.token}`);
+
+    expect(response.status).toBe(200);
+    const payload = JSON.parse(response.text) as {
+      chats: Array<{ title: string; messages: Array<{ content: string }> }>;
+    };
+    expect(payload.chats).toHaveLength(55);
+    expect(payload.chats[0].messages.map((m) => m.content)).toEqual(['Same-time A', 'Same-time B']);
+  });
+});
+
+describe('ExportController backpressure and disconnect', () => {
+  function createMockRes(writeImpl: (chunk: string) => boolean) {
+    const emitter = new EventEmitter();
+    const res = Object.assign(emitter, {
+      writableEnded: false,
+      destroyed: false,
+      setHeader: vi.fn(),
+      write: vi.fn((chunk: string) => writeImpl(chunk)),
+      end: vi.fn(() => {
+        res.writableEnded = true;
+      }),
+    });
+    return res;
+  }
+
+  it('waits for drain before reading the next batch on a slow client', async () => {
+    const user = { _id: { toString: () => 'u1' }, name: 'Alice', email: 'a@example.com' };
+    const chatBatch = Array.from({ length: 50 }, (_, i) => ({
+      _id: { toString: () => `c${i}` },
+      title: `Chat ${i}`,
+      disabledTools: [],
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    }));
+
+    const listBatchByUser = vi.fn().mockResolvedValueOnce(chatBatch).mockResolvedValueOnce([]);
+    const listBatchByChatForUser = vi.fn().mockResolvedValue([]);
+
+    const controller = new ExportController(
+      { findById: vi.fn().mockResolvedValue(user) } as unknown as UserDAO,
+      { listBatchByUser } as unknown as ChatDAO,
+      { listBatchByChatForUser } as unknown as MessageDAO,
+    );
+
+    let writeCalls = 0;
+    const res = createMockRes(() => {
+      writeCalls += 1;
+      return writeCalls !== 2;
+    });
+
+    const req = { userId: 'u1' } as unknown as Request;
+    const next = vi.fn() as unknown as NextFunction;
+    const done = controller.exportMyData(req, res as unknown as Response, next);
+
+    await vi.waitFor(() => expect(writeCalls).toBe(2));
+    expect(listBatchByUser).toHaveBeenCalledTimes(1);
+
+    res.emit('drain');
+    await done;
+
+    expect(listBatchByUser).toHaveBeenCalledTimes(2);
+    expect(res.end).toHaveBeenCalledOnce();
+  });
+
+  it('stops reading from the database when the client disconnects', async () => {
+    const user = { _id: { toString: () => 'u1' }, name: 'Alice', email: 'a@example.com' };
+    const chatBatch = Array.from({ length: 50 }, (_, i) => ({
+      _id: { toString: () => `c${i}` },
+      title: `Chat ${i}`,
+      disabledTools: [],
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    }));
+
+    const listBatchByUser = vi.fn().mockResolvedValueOnce(chatBatch).mockResolvedValueOnce([]);
+    const listBatchByChatForUser = vi.fn().mockResolvedValue([]);
+
+    const controller = new ExportController(
+      { findById: vi.fn().mockResolvedValue(user) } as unknown as UserDAO,
+      { listBatchByUser } as unknown as ChatDAO,
+      { listBatchByChatForUser } as unknown as MessageDAO,
+    );
+
+    let writeCalls = 0;
+    const res = createMockRes(() => {
+      writeCalls += 1;
+      return writeCalls !== 2;
+    });
+
+    const req = { userId: 'u1' } as unknown as Request;
+    const next = vi.fn() as unknown as NextFunction;
+    const done = controller.exportMyData(req, res as unknown as Response, next);
+
+    await vi.waitFor(() => expect(writeCalls).toBe(2));
+    res.emit('close');
+    await done;
+
+    expect(listBatchByUser).toHaveBeenCalledTimes(1);
+    expect(res.end).not.toHaveBeenCalled();
   });
 });

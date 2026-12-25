@@ -1,4 +1,4 @@
-import type { RequestHandler } from 'express';
+import type { RequestHandler, Response } from 'express';
 import { chatDAO } from '../DAO/chat.dao.js';
 import type { ChatDAO } from '../DAO/chat.dao.js';
 import { messageDAO } from '../DAO/message.dao.js';
@@ -10,6 +10,25 @@ import { AppError } from '../utils/AppError.js';
 const EXPORT_BATCH_SIZE = 50;
 
 /** Streams a user's exportable profile, chats, and messages as a JSON download. */
+
+async function writeChunk(res: Response, chunk: string, isDisconnected: () => boolean): Promise<boolean> {
+  if (isDisconnected()) return false;
+  if (res.write(chunk)) return true;
+  if (isDisconnected()) return false;
+
+  await new Promise<void>((resolve) => {
+    const onDone = () => {
+      res.off('drain', onDone);
+      res.off('close', onDone);
+      resolve();
+    };
+    res.once('drain', onDone);
+    res.once('close', onDone);
+  });
+
+  return !isDisconnected();
+}
+
 export class ExportController {
   constructor(
     private readonly users: UserDAO = userDAO,
@@ -35,40 +54,58 @@ export class ExportController {
     res.setHeader('Content-Disposition', `attachment; filename="quietchat-export-${date}.json"`);
     res.setHeader('Cache-Control', 'no-store');
 
-    res.write(
-      `{"exportedAt":${JSON.stringify(new Date().toISOString())},"user":${JSON.stringify(exportedUser)},"chats":[`,
-    );
+    let closed = false;
+    const onClose = () => {
+      if (!res.writableEnded) closed = true;
+    };
+    res.once('close', onClose);
+    const isDisconnected = () => closed || res.destroyed;
+
+    if (
+      !(await writeChunk(
+        res,
+        `{"exportedAt":${JSON.stringify(new Date().toISOString())},"user":${JSON.stringify(exportedUser)},"chats":[`,
+        isDisconnected,
+      ))
+    ) {
+      return;
+    }
 
     let firstChat = true;
     let lastChatId: string | undefined;
 
-    while (true) {
+    while (!isDisconnected()) {
       const chatBatch = await this.chats.listBatchByUser(userId, EXPORT_BATCH_SIZE, lastChatId);
       if (chatBatch.length === 0) break;
 
       for (const chat of chatBatch) {
-        if (!firstChat) res.write(',');
+        if (!firstChat && !(await writeChunk(res, ',', isDisconnected))) return;
         firstChat = false;
 
         const chatId = chat._id.toString();
-        res.write(
-          `{"id":${JSON.stringify(chatId)},"title":${JSON.stringify(chat.title)},"disabledTools":${JSON.stringify(chat.disabledTools)},"createdAt":${JSON.stringify(chat.createdAt)},"updatedAt":${JSON.stringify(chat.updatedAt)},"messages":[`,
-        );
+        if (
+          !(await writeChunk(
+            res,
+            `{"id":${JSON.stringify(chatId)},"title":${JSON.stringify(chat.title)},"disabledTools":${JSON.stringify(chat.disabledTools)},"createdAt":${JSON.stringify(chat.createdAt)},"updatedAt":${JSON.stringify(chat.updatedAt)},"messages":[`,
+            isDisconnected,
+          ))
+        ) {
+          return;
+        }
 
         let firstMessage = true;
-        let lastMessageId: string | undefined;
-
-        while (true) {
+        let lastMessageCursor: { createdAt: Date; id: string } | undefined;
+        while (!isDisconnected()) {
           const messageBatch = await this.messages.listBatchByChatForUser(
             chatId,
             userId,
             EXPORT_BATCH_SIZE,
-            lastMessageId,
+            lastMessageCursor,
           );
           if (messageBatch.length === 0) break;
 
           for (const msg of messageBatch) {
-            if (!firstMessage) res.write(',');
+            if (!firstMessage && !(await writeChunk(res, ',', isDisconnected))) return;
             firstMessage = false;
 
             const exportedMessage = {
@@ -78,21 +115,26 @@ export class ExportController {
               toolsUsed: msg.toolsUsed,
               ...(msg.usage ? { usage: msg.usage } : {}),
             };
-            res.write(JSON.stringify(exportedMessage));
+            if (!(await writeChunk(res, JSON.stringify(exportedMessage), isDisconnected))) return;
           }
 
-          lastMessageId = messageBatch[messageBatch.length - 1]._id.toString();
+          const lastMessage = messageBatch[messageBatch.length - 1];
+          lastMessageCursor = {
+            createdAt: lastMessage.createdAt,
+            id: lastMessage._id.toString(),
+          };
           if (messageBatch.length < EXPORT_BATCH_SIZE) break;
         }
 
-        res.write(']}');
+        if (!(await writeChunk(res, ']}', isDisconnected))) return;
       }
 
       lastChatId = chatBatch[chatBatch.length - 1]._id.toString();
       if (chatBatch.length < EXPORT_BATCH_SIZE) break;
     }
 
-    res.write(']}');
+    if (!(await writeChunk(res, ']}', isDisconnected))) return;
+    res.off('close', onClose);
     res.end();
   };
 }

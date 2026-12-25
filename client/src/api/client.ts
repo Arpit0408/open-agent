@@ -126,12 +126,46 @@ export async function requestStream(path: string, init: RequestInit): Promise<Re
   return response;
 }
 
+export const MAX_EXPORT_BYTES = 25 * 1024 * 1024;
+
+async function readBoundedBlob(response: Response, maxBytes: number): Promise<Blob> {
+  const contentLength = Number(response.headers.get('Content-Length'));
+  if (Number.isFinite(contentLength) && contentLength > maxBytes) {
+    throw new ApiError('Export exceeds the maximum allowed size', 413);
+  }
+
+  if (!response.body) {
+    const blob = await response.blob();
+    if (blob.size > maxBytes) {
+      throw new ApiError('Export exceeds the maximum allowed size', 413);
+    }
+    return blob;
+  }
+
+  const reader = response.body.getReader();
+  const chunks: Uint8Array<ArrayBuffer>[] = [];
+  let totalBytes = 0;
+
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    totalBytes += value.byteLength;
+    if (totalBytes > maxBytes) {
+      await reader.cancel();
+      throw new ApiError('Export exceeds the maximum allowed size', 413);
+    }
+    chunks.push(new Uint8Array(value));
+  }
+
+  return new Blob(chunks, { type: 'application/json' });
+}
+
 function filenameFromDisposition(header: string | null, fallback: string): string {
   const match = /filename="([^"]+)"/.exec(header ?? '');
   return match?.[1] || fallback;
 }
 
-export async function exportUserData(): Promise<void> {
+export async function exportUserData(maxBytes = MAX_EXPORT_BYTES): Promise<void> {
   const fetchExport = () => {
     const headers = new Headers();
     if (accessToken) headers.set('Authorization', `Bearer ${accessToken}`);
@@ -168,7 +202,7 @@ export async function exportUserData(): Promise<void> {
     throw new ApiError(message, response.status);
   }
 
-  const blob = await response.blob();
+  const blob = await readBoundedBlob(response, maxBytes);
   const fallback = `quietchat-export-${new Date().toISOString().slice(0, 10)}.json`;
   const filename = filenameFromDisposition(response.headers.get('Content-Disposition'), fallback);
   const url = URL.createObjectURL(blob);
